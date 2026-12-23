@@ -633,7 +633,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px
 
 @media (max-width: 700px) {
   .dashboard { padding: 26px 16px 48px; }
-  .album-grid { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 14px; }
+  .album-grid { grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 14px; }
   .back-button span { display: none; }
   .back-button { padding: 8px; }
 }
