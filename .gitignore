@@ -1,0 +1,8 @@
+node_modules
+dist
+.env.local
+.env
+
+.vercel
+.env*
+.trae-html-share-packages/
