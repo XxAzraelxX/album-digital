@@ -1,4 +1,5 @@
 import { supabase } from './supabase'
+import { uploadContentType } from './fileValidation'
 
 // Bucket donde se guardan las fotos de perfil, en carpetas {user_id}/...
 export const avatarsBucket = 'avatars'
@@ -65,7 +66,7 @@ export async function uploadAvatar(file: File): Promise<string | null> {
   const { error: uploadError } = await supabase.storage.from(avatarsBucket).upload(path, file, {
     cacheControl: '3600',
     upsert: false,
-    contentType: file.type || undefined,
+    contentType: uploadContentType(file),
   })
   if (uploadError) throw uploadError
 

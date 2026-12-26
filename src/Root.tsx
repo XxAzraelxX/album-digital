@@ -4,6 +4,8 @@ import AlbumView from './AlbumView'
 import AuthScreen from './AuthScreen'
 import ResetPasswordScreen from './ResetPasswordScreen'
 import { AuthProvider, useAuth } from './AuthProvider'
+import CookieConsent from './CookieConsent'
+import LegalDocs from './LegalDocs'
 import { readSharedAlbum, redeemShare } from './cloudAlbum'
 import { loadProfile } from './profile'
 import type { Profile } from './profile'
@@ -23,7 +25,12 @@ function AuthGate() {
   }
   if (recovery) return <ResetPasswordScreen />
   if (!session) return <AuthScreen />
-  return <App />
+  return (
+    <>
+      <App />
+      <CookieConsent />
+    </>
+  )
 }
 
 // Lee el token de compartición de la URL (".../?album=<id>&share=<token>").
@@ -124,14 +131,17 @@ function SharedAlbumEntry({ token }: { token: string }) {
 
   if (status === 'ready' && resolved) {
     return (
-      <AlbumView
-        key={`${resolved.albumId}:${resolved.mode}`}
-        albumId={resolved.albumId}
-        profile={profile}
-        mode={resolved.mode}
-        shareToken={resolved.shareToken}
-        onExit={exitShare}
-      />
+      <>
+        <AlbumView
+          key={`${resolved.albumId}:${resolved.mode}`}
+          albumId={resolved.albumId}
+          profile={profile}
+          mode={resolved.mode}
+          shareToken={resolved.shareToken}
+          onExit={exitShare}
+        />
+        <CookieConsent />
+      </>
     )
   }
 
@@ -139,11 +149,19 @@ function SharedAlbumEntry({ token }: { token: string }) {
 }
 
 export default function Root() {
-  if (!supabaseEnabled) return <App />
+  if (!supabaseEnabled) {
+    return (
+      <>
+        <App />
+        <LegalDocs />
+      </>
+    )
+  }
   const shareToken = readShareToken()
   return (
     <AuthProvider>
       {shareToken ? <SharedAlbumEntry token={shareToken} /> : <AuthGate />}
+      <LegalDocs />
     </AuthProvider>
   )
 }

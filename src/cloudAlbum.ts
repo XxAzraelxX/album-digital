@@ -1,5 +1,6 @@
 import type { AlbumData } from './types'
 import { mediaBucket, supabase, supabaseEnabled } from './supabase'
+import { uploadContentType } from './fileValidation'
 
 export type AlbumSummary = {
   id: string
@@ -210,7 +211,7 @@ export async function uploadMediaFile(file: File, folder: 'images' | 'audio', al
   const { error } = await supabase.storage.from(mediaBucket).upload(path, file, {
     cacheControl: '3600',
     upsert: false,
-    contentType: file.type || undefined,
+    contentType: uploadContentType(file),
   })
 
   if (error) throw error

@@ -10,9 +10,11 @@ import TopBar from './TopBar'
 import AppFooter from './AppFooter'
 import type { Profile } from './profile'
 import { createThumbnailFile, optimizeImageFile } from './imageOptimize'
+import { ACCEPT, validateFile } from './fileValidation'
 import { AUDIO_PREFIX, deleteAudio, getAudio, saveAudio } from './mediaStore'
 import { emptyAlbum } from './seed'
 import { supabaseEnabled } from './supabase'
+import { useSignedMedia } from './signedMedia'
 import { useAlbumDoc } from './collab/useAlbumDoc'
 import CollaboratorsBar from './collab/CollaboratorsBar'
 import { peerColor, shortPeerName } from './collab/peerColor'
@@ -245,6 +247,22 @@ export default function AlbumView({ albumId, profile, onOpenProfile, onExit, mod
   const activeMusic = useMemo(() => album.music.find(
     item => currentPrintedPage >= item.startPage && currentPrintedPage <= item.endPage && item.src.trim()
   ), [album.music, currentPrintedPage])
+  // El bucket de medios es privado: las fotos y el audio solo se sirven con una
+  // URL firmada temporal. Se recogen aquí todas las rutas del álbum y se
+  // resuelven al pintar (por sesión o, para un enlace compartido sin sesión,
+  // con el token). Ver src/signedMedia.ts.
+  const mediaValues = useMemo(() => {
+    const values = [album.coverImage]
+    for (const page of album.pages) {
+      for (const photo of page.photos) {
+        if (photo.src) values.push(photo.src)
+        if (photo.thumb) values.push(photo.thumb)
+      }
+    }
+    for (const track of album.music) if (track.src) values.push(track.src)
+    return values
+  }, [album])
+  const mediaUrl = useSignedMedia(mediaValues, readOnly ? shareToken : undefined)
   const textColors = { ...DEFAULT_TEXT_COLORS, ...album.textColors }
   const coverColor = album.coverColor ?? DEFAULT_COVER_COLOR
   // Con la imagen a pantalla completa, el título y el subtítulo no se dibujan
@@ -420,15 +438,16 @@ export default function AlbumView({ albumId, profile, onOpenProfile, onExit, mod
   }, [album, albumId])
 
   // Las canciones subidas se recuperan del almacén local y se sirven como blob.
+  // Las de la nube se resuelven a una URL firmada (bucket privado).
   useEffect(() => {
     const musicId = activeMusic?.id ?? ''
-    const src = activeMusic?.src.trim() ?? ''
-    if (!src.startsWith(AUDIO_PREFIX)) {
-      setResolvedAudio({ musicId, src })
+    const raw = activeMusic?.src.trim() ?? ''
+    if (!raw.startsWith(AUDIO_PREFIX)) {
+      setResolvedAudio({ musicId, src: raw ? mediaUrl(raw) : '' })
       return
     }
     let cancelled = false
-    getAudio(src.slice(AUDIO_PREFIX.length)).then(blob => {
+    getAudio(raw.slice(AUDIO_PREFIX.length)).then(blob => {
       if (!blob) {
         if (!cancelled) {
           setResolvedAudio({ musicId, src: '' })
@@ -446,7 +465,7 @@ export default function AlbumView({ albumId, profile, onOpenProfile, onExit, mod
       if (!cancelled) setResolvedAudio({ musicId, src: '' })
     })
     return () => { cancelled = true }
-  }, [activeMusic])
+  }, [activeMusic, mediaUrl])
 
   useEffect(() => {
     const audio = audioRef.current
@@ -539,21 +558,17 @@ export default function AlbumView({ albumId, profile, onOpenProfile, onExit, mod
     })
   }
 
-  function validateImageFile(file: File) {
-    if (!file.type.startsWith('image/')) {
-      window.alert('Selecciona un archivo de imagen (JPG, PNG, WEBP...).')
-      return false
-    }
-    if (file.size > 25 * 1024 * 1024) {
-      window.alert('La imagen es demasiado grande (máximo 25 MB).')
-      return false
-    }
-    return true
+  // Valida el archivo (lista blanca, tipo, firma binaria y decodificación) y
+  // muestra el motivo del rechazo si no pasa las comprobaciones.
+  async function checkFile(file: File, kind: 'image' | 'audio' | 'json') {
+    const result = await validateFile(file, kind)
+    if (!result.ok) window.alert(result.message)
+    return result.ok
   }
 
   // Imagen única (por ejemplo la portada): se comprime y reescala antes de subirla.
   async function readImageFile(file: File | undefined) {
-    if (!file || !validateImageFile(file)) return null
+    if (!file || !(await checkFile(file, 'image'))) return null
     const optimized = await optimizeImageFile(file)
     if (!supabaseEnabled || !albumId) return readFileAsDataUrl(optimized)
 
@@ -568,7 +583,7 @@ export default function AlbumView({ albumId, profile, onOpenProfile, onExit, mod
   // Fotografía de página: además de la imagen completa se genera una miniatura
   // para que la cuadrícula cargue rápido; la foto completa se ve al hacer clic.
   async function readImagePair(file: File | undefined): Promise<{ src: string; thumb: string } | null> {
-    if (!file || !validateImageFile(file)) return null
+    if (!file || !(await checkFile(file, 'image'))) return null
     const full = await optimizeImageFile(file)
     const thumbFile = file.type === 'image/gif' ? null : await createThumbnailFile(file)
 
@@ -641,11 +656,8 @@ export default function AlbumView({ albumId, profile, onOpenProfile, onExit, mod
     })
   }
 
-  function storeAudio(musicId: string, file: File) {
-    if (!file.type.startsWith('audio/')) {
-      window.alert('Selecciona un archivo de audio (MP3, WAV, OGG, M4A...).')
-      return
-    }
+  async function storeAudio(musicId: string, file: File) {
+    if (!(await checkFile(file, 'audio'))) return
     const previous = album.music.find(item => item.id === musicId)?.src ?? ''
 
     if (supabaseEnabled && albumId) {
@@ -968,8 +980,8 @@ export default function AlbumView({ albumId, profile, onOpenProfile, onExit, mod
     URL.revokeObjectURL(url)
   }
 
-  function importAlbum(file?: File) {
-    if (!file) return
+  async function importAlbum(file?: File) {
+    if (!file || !(await checkFile(file, 'json'))) return
     const reader = new FileReader()
     reader.onload = () => {
       try {
@@ -1007,12 +1019,12 @@ export default function AlbumView({ albumId, profile, onOpenProfile, onExit, mod
     const showMidSubtitle = Boolean(page.midSubtitle?.trim() && bottomSection.length > 0)
     const renderPhotoCard = (photo: Photo) => interactive ? (
       <button className="photo-card" key={photo.id} onClick={() => setSelectedPhoto({ photo, side })} aria-label={`Ampliar ${photo.caption || 'fotografía'}`}>
-        <span className="photo-frame"><img src={photo.thumb || photo.src} alt={photo.caption} loading="lazy" /></span>
+        <span className="photo-frame"><img src={mediaUrl(photo.thumb || photo.src)} alt={photo.caption} loading="lazy" /></span>
         <span className="photo-caption">{photo.caption}</span>
       </button>
     ) : (
       <div className="photo-card" key={photo.id}>
-        <span className="photo-frame"><img src={photo.thumb || photo.src} alt={photo.caption} loading="lazy" /></span>
+        <span className="photo-frame"><img src={mediaUrl(photo.thumb || photo.src)} alt={photo.caption} loading="lazy" /></span>
         <span className="photo-caption">{photo.caption}</span>
       </div>
     )
@@ -1117,7 +1129,7 @@ export default function AlbumView({ albumId, profile, onOpenProfile, onExit, mod
             {renderStaticPage(album.pages[1], 'right', 1)}
             <div className="opening-cover">
               <div className={`cover-face cover-front ${coverImageFull ? 'cover-image-full' : ''}`}>
-                {album.coverImage && <img className="cover-image" src={album.coverImage} alt="" />}
+                {album.coverImage && <img className="cover-image" src={mediaUrl(album.coverImage)} alt="" />}
                 {!coverImageFull && (
                   <>
                     <span className="cover-inner-border" />
@@ -1229,7 +1241,7 @@ export default function AlbumView({ albumId, profile, onOpenProfile, onExit, mod
                 <p>{selectedPhoto.photo.description || 'Este momento merece un lugar especial en nuestra historia.'}</p>
               </div>
             )}
-            <div className="modal-image-wrap"><img src={selectedPhoto.photo.src} alt={selectedPhoto.photo.caption} /></div>
+            <div className="modal-image-wrap"><img src={mediaUrl(selectedPhoto.photo.src)} alt={selectedPhoto.photo.caption} /></div>
             {selectedPhoto.side === 'left' && (
               <div className="modal-description">
                 <p className="eyebrow">UN RECUERDO</p>
@@ -1340,10 +1352,10 @@ export default function AlbumView({ albumId, profile, onOpenProfile, onExit, mod
                       <button className="outline-button" onClick={() => coverFileRef.current?.click()}><Upload size={15} /> Subir desde el dispositivo</button>
                       {album.coverImage && <button className="outline-button" onClick={() => { clearCloudMedia(album.coverImage); updateAlbum({ coverImage: '' }) }}><Trash2 size={15} /> Quitar</button>}
                     </div>
-                    <input ref={coverFileRef} type="file" accept="image/*" hidden onChange={event => { uploadCover(event.target.files?.[0]); event.target.value = '' }} />
+                    <input ref={coverFileRef} type="file" accept={ACCEPT.image} hidden onChange={event => { uploadCover(event.target.files?.[0]); event.target.value = '' }} />
                     {album.coverImage && (
                       <>
-                        <div className="media-preview"><img src={album.coverImage} alt="Vista previa de la portada" /></div>
+                        <div className="media-preview"><img src={mediaUrl(album.coverImage)} alt="Vista previa de la portada" /></div>
                         <label className="checkbox-field">
                           <input
                             {...fieldProps('album:coverImageFull')}
@@ -1551,7 +1563,7 @@ export default function AlbumView({ albumId, profile, onOpenProfile, onExit, mod
                               {page.photos.map((photo, photoIndex) => (
                                 <div className="photo-editor-item" key={photo.id}>
                                   <div className="photo-editor-top"><span>Foto {photoIndex + 1}</span><button className="mini-icon danger" onClick={() => removePhoto(index, photo.id)} aria-label="Eliminar foto"><Trash2 size={13} /></button></div>
-                                  {photo.src && <div className="media-preview"><img src={photo.src} alt="" /></div>}
+                                  {photo.src && <div className="media-preview"><img src={mediaUrl(photo.src)} alt="" /></div>}
                                   <label>URL de la imagen<input {...fieldProps(`photo:${photo.id}:src`)} value={photo.src} onChange={event => updatePhoto(index, photo.id, { src: event.target.value, thumb: '' })} onPaste={event => pastePhotoImage(event, index, photo)} placeholder="https://... o pega con Ctrl+V" /><CollabTag owner={fieldOwners.get(`photo:${photo.id}:src`)} /></label>
                                   <div className="upload-row">
                                     <button className="outline-button" onClick={() => { photoTargetRef.current = { pageIndex: index, photoId: photo.id }; photoFileRef.current?.click() }}><Upload size={15} /> Subir desde el dispositivo</button>
@@ -1569,7 +1581,7 @@ export default function AlbumView({ albumId, profile, onOpenProfile, onExit, mod
                     )}
                   </div>
                 ))}
-                <input ref={photoFileRef} type="file" accept="image/*" hidden onChange={event => { uploadPhoto(event.target.files?.[0]); event.target.value = '' }} />
+                <input ref={photoFileRef} type="file" accept={ACCEPT.image} hidden onChange={event => { uploadPhoto(event.target.files?.[0]); event.target.value = '' }} />
                 <button className="outline-button full" onClick={addPage}><Plus size={16} /> Añadir página de fotografías</button>
               </section>
 
@@ -1598,7 +1610,7 @@ export default function AlbumView({ albumId, profile, onOpenProfile, onExit, mod
                     </div>
                   </div>
                 ))}
-                <input ref={musicFileRef} type="file" accept="audio/*" hidden onChange={event => { uploadMusic(event.target.files?.[0]); event.target.value = '' }} />
+                <input ref={musicFileRef} type="file" accept={ACCEPT.audio} hidden onChange={event => { uploadMusic(event.target.files?.[0]); event.target.value = '' }} />
                 <button className="outline-button full" onClick={addMusicRange}><Plus size={15} /> Añadir canción</button>
               </section>
             </div>
@@ -1614,7 +1626,7 @@ export default function AlbumView({ albumId, profile, onOpenProfile, onExit, mod
                 {supabaseEnabled && albumId && <button className="outline-button" onClick={syncAlbumNow}>Sincronizar ahora</button>}
                 <button className="outline-button" onClick={exportAlbum}><Upload size={15} /> Exportar JSON</button>
                 <button className="outline-button" onClick={() => importRef.current?.click()}><ArrowLeft size={15} /> Importar</button>
-                <input ref={importRef} type="file" accept="application/json,.json" hidden onChange={event => importAlbum(event.target.files?.[0])} />
+                <input ref={importRef} type="file" accept={ACCEPT.json} hidden onChange={event => importAlbum(event.target.files?.[0])} />
               </div>
               <p className="field-help">El JSON sigue siendo una copia de seguridad útil, pero la fuente principal es Supabase. Si quitas o reemplazas un archivo subido al bucket, se borra también del almacenamiento.</p>
             </div>

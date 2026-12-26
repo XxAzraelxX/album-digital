@@ -3,6 +3,7 @@ import type { FormEvent } from 'react'
 import { Check, CircleAlert, Loader2, LogOut, Trash2, Upload, X } from 'lucide-react'
 import { useAuth } from './AuthProvider'
 import { createThumbnailFile } from './imageOptimize'
+import { ACCEPT, validateFile } from './fileValidation'
 import { missingPasswordChecks } from './password'
 import { accountHasPassword, clearAvatar, deleteAvatarFile, updateProfileNames, uploadAvatar } from './profile'
 import type { Profile } from './profile'
@@ -75,8 +76,9 @@ export default function ProfilePanel({ profile, onProfileChange, onClose }: Prof
 
   async function handleAvatarFile(file?: File) {
     if (!file) return
-    if (!file.type.startsWith('image/')) {
-      setError('Selecciona un archivo de imagen (JPG, PNG, WEBP...).')
+    const check = await validateFile(file, 'image')
+    if (!check.ok) {
+      setError(check.message)
       return
     }
     setUploading(true)
@@ -227,7 +229,7 @@ export default function ProfilePanel({ profile, onProfileChange, onClose }: Prof
                   <Trash2 size={15} /> Quitar
                 </button>
               )}
-              <input ref={fileRef} type="file" accept="image/*" hidden onChange={event => { handleAvatarFile(event.target.files?.[0]); event.target.value = '' }} />
+              <input ref={fileRef} type="file" accept={ACCEPT.image} hidden onChange={event => { handleAvatarFile(event.target.files?.[0]); event.target.value = '' }} />
             </div>
           </div>
 

@@ -7,6 +7,7 @@ import HoldToConfirmButton from './HoldToConfirmButton'
 import AppFooter from './AppFooter'
 import ShareDialog from './ShareDialog'
 import TopBar from './TopBar'
+import { useSignedMedia } from './signedMedia'
 import type { Profile } from './profile'
 
 type AlbumsDashboardProps = {
@@ -31,6 +32,9 @@ export default function AlbumsDashboard({ profile, onOpenProfile, onOpenAlbum }:
   const [pending, setPending] = useState<AlbumSummary | null>(null)
   // Álbum cuyo diálogo de compartir está abierto (null = cerrado).
   const [sharing, setSharing] = useState<AlbumSummary | null>(null)
+  // El bucket de medios es privado: las portadas se resuelven a URLs firmadas
+  // con la sesión del usuario. Ver src/signedMedia.ts.
+  const coverUrl = useSignedMedia(albums.map(album => album.coverImage))
 
   useEffect(() => {
     let cancelled = false
@@ -115,7 +119,7 @@ export default function AlbumsDashboard({ profile, onOpenProfile, onOpenAlbum }:
                 <button className="album-card-open" onClick={() => onOpenAlbum(album.id)} aria-label={`Abrir ${album.title}`}>
                   <div className="album-card-cover">
                     {album.coverImage
-                      ? <img src={album.coverImage} alt="" loading="lazy" />
+                      ? <img src={coverUrl(album.coverImage)} alt="" loading="lazy" />
                       : <span className="album-card-cover-empty"><ImagePlus size={26} strokeWidth={1.3} /></span>}
                   </div>
                   <div className="album-card-info">
