@@ -5,6 +5,8 @@ import AuthScreen from './AuthScreen'
 import ResetPasswordScreen from './ResetPasswordScreen'
 import { AuthProvider, useAuth } from './AuthProvider'
 import { readSharedAlbum, redeemShare } from './cloudAlbum'
+import { loadProfile } from './profile'
+import type { Profile } from './profile'
 import { supabaseEnabled } from './supabase'
 
 // Decide qué pantalla mostrar según la sesión. Si Supabase no está configurado,
@@ -42,6 +44,21 @@ function SharedAlbumEntry({ token }: { token: string }) {
   const { loading, session } = useAuth()
   const [status, setStatus] = useState<'loading' | 'invalid' | 'needs-auth' | 'ready'>('loading')
   const [resolved, setResolved] = useState<ResolvedShare | null>(null)
+  // Perfil del colaborador con sesión: se publica en la presencia del álbum.
+  const [profile, setProfile] = useState<Profile | null>(null)
+
+  // Carga el perfil mientras hay sesión (para los avatares de colaboradores).
+  useEffect(() => {
+    if (!session) {
+      setProfile(null)
+      return
+    }
+    let cancelled = false
+    loadProfile()
+      .then(data => { if (!cancelled) setProfile(data) })
+      .catch(() => { if (!cancelled) setProfile(null) })
+    return () => { cancelled = true }
+  }, [session])
 
   useEffect(() => {
     if (loading) return
@@ -110,6 +127,7 @@ function SharedAlbumEntry({ token }: { token: string }) {
       <AlbumView
         key={`${resolved.albumId}:${resolved.mode}`}
         albumId={resolved.albumId}
+        profile={profile}
         mode={resolved.mode}
         shareToken={resolved.shareToken}
         onExit={exitShare}

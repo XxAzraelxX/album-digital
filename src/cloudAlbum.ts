@@ -110,32 +110,65 @@ export async function createAlbum(content: AlbumData): Promise<string | null> {
   return data?.id ?? null
 }
 
-export async function loadAlbum(id: string): Promise<AlbumData | null> {
-  if (!supabase) return null
+/** Contenido de un álbum y, si ya existe, su instantánea CRDT (Fase 3). */
+export type LoadedAlbum = {
+  content: AlbumData | null
+  yjsState: string | null
+}
+
+// Carga el álbum con todo lo que necesita el editor: el contenido (fuente de la
+// app antigua y del panel) y la instantánea CRDT, si el álbum ya se abrió con el
+// editor colaborativo.
+export async function loadAlbumDoc(id: string): Promise<LoadedAlbum> {
+  if (!supabase) return { content: null, yjsState: null }
   const { data, error } = await supabase
     .from('albums')
-    .select('content')
+    .select('content, yjs_state')
     .eq('id', id)
     .maybeSingle()
 
   if (error) throw error
-  return (data?.content as AlbumData | null) ?? null
+  return {
+    content: (data?.content as AlbumData | null) ?? null,
+    yjsState: (data?.yjs_state as string | null) ?? null,
+  }
+}
+
+// Detecta el error de "columna yjs_state inexistente", que ocurre mientras la
+// migración de la Fase 3 no se ha aplicado todavía en el proyecto.
+function isMissingYjsState(error: { code?: string; message?: string }): boolean {
+  if (error.code === '42703' || error.code === 'PGRST204') return true
+  return error.message?.includes('yjs_state') ?? false
 }
 
 // Guarda el contenido y mantiene sincronizados los campos que usa el panel
 // (title y cover_image) para no tener que leer todo el contenido al listar.
-export async function saveAlbum(id: string, content: AlbumData): Promise<void> {
+// Si se pasa `yjsState`, también se persiste la instantánea del documento CRDT
+// (requiere la migración de la Fase 3: columna albums.yjs_state).
+export async function saveAlbum(id: string, content: AlbumData, yjsState?: string): Promise<void> {
   if (!supabase) return
-  const { error } = await supabase
-    .from('albums')
-    .update({
-      content,
-      title: content.title ?? '',
-      cover_image: content.coverImage || null,
-    })
-    .eq('id', id)
+  const patch: Record<string, unknown> = {
+    content,
+    title: content.title ?? '',
+    cover_image: content.coverImage || null,
+  }
+  if (yjsState !== undefined) patch.yjs_state = yjsState
+  const { error } = await supabase.from('albums').update(patch).eq('id', id)
+  if (!error) return
 
-  if (error) throw error
+  // Si el único problema es que aún no existe la columna de la instantánea
+  // CRDT, se reintenta sin ella para no perder el contenido del álbum. Así el
+  // editor sigue funcionando aunque la migración se aplique más tarde.
+  if (yjsState !== undefined && isMissingYjsState(error)) {
+    const { error: retryError } = await supabase
+      .from('albums')
+      .update({ content, title: patch.title, cover_image: patch.cover_image })
+      .eq('id', id)
+    if (retryError) throw retryError
+    return
+  }
+
+  throw error
 }
 
 export async function deleteAlbum(id: string): Promise<void> {

@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import type { AnimationEvent, ClipboardEvent, CSSProperties, DragEvent } from 'react'
+import type { AnimationEvent, ClipboardEvent, CSSProperties, DragEvent, FocusEvent } from 'react'
 import {
   ArrowLeft, ArrowRight, Check, ChevronDown, ChevronLeft, ChevronRight,
   Cloud, CloudOff, GripVertical, ImagePlus, Music2, Pencil, Plus, Settings2, Trash2, TriangleAlert, Upload, X
 } from 'lucide-react'
-import { deleteOwnedMedia, loadAlbum, readSharedAlbum, saveAlbum, uploadMediaFile } from './cloudAlbum'
+import { deleteOwnedMedia, loadAlbumDoc, readSharedAlbum, saveAlbum, uploadMediaFile } from './cloudAlbum'
 import HoldToConfirmButton from './HoldToConfirmButton'
 import TopBar from './TopBar'
 import AppFooter from './AppFooter'
@@ -13,6 +13,10 @@ import { createThumbnailFile, optimizeImageFile } from './imageOptimize'
 import { AUDIO_PREFIX, deleteAudio, getAudio, saveAudio } from './mediaStore'
 import { emptyAlbum } from './seed'
 import { supabaseEnabled } from './supabase'
+import { useAlbumDoc } from './collab/useAlbumDoc'
+import CollaboratorsBar from './collab/CollaboratorsBar'
+import { peerColor, shortPeerName } from './collab/peerColor'
+import type { Peer } from './collab/realtimeProvider'
 import type { AlbumData, AlbumPage, AlbumTextColors, MusicRange, Photo } from './types'
 
 const STORAGE_KEY = 'album-digital-v1'
@@ -34,10 +38,41 @@ const DEFAULT_COVER_SUBTITLE_SIZE = 100
 const DEFAULT_PAGE_TITLE_SIZE = 100
 const DEFAULT_PAGE_SUBTITLE_SIZE = 100
 const DEFAULT_PAGE_CAPTION_SIZE = 100
+// Color de la portada y del marco decorativo de las páginas (café de siempre).
+const DEFAULT_COVER_COLOR = '#78654e'
+// Paleta rápida de colores para la portada y los bordes de las páginas.
+const COVER_COLOR_PRESETS: { name: string; value: string }[] = [
+  { name: 'Café', value: '#78654e' },
+  { name: 'Terracota', value: '#a5643f' },
+  { name: 'Vino', value: '#8c3b3b' },
+  { name: 'Verde bosque', value: '#2f5d50' },
+  { name: 'Azul marino', value: '#33506e' },
+  { name: 'Morado', value: '#5b4b7a' },
+  { name: 'Grafito', value: '#3f4147' },
+  { name: 'Arena', value: '#a98b4e' }
+]
 
 // Cada álbum tiene su propia copia local, así que la clave incluye su id.
 function storageKeyFor(albumId: string | null) {
   return albumId ? `${STORAGE_KEY}:${albumId}` : STORAGE_KEY
+}
+
+// Props que marcan un campo editable del panel: lo identifican (data-field) y,
+// si otra persona lo está editando, le añaden el resaltado con su color.
+type FieldProps = {
+  'data-field': string
+  className?: string
+  style?: CSSProperties
+}
+
+// Etiqueta flotante que señala quién está editando un campo, como en Drive.
+function CollabTag({ owner }: { owner?: Peer }) {
+  if (!owner) return null
+  return (
+    <span className="collab-field-tag" style={{ background: peerColor(owner.key) }}>
+      {shortPeerName(owner.name)}
+    </span>
+  )
 }
 
 // Colores de texto del álbum, con migración desde el formato antiguo (un solo
@@ -63,6 +98,8 @@ function normalizeAlbum(data: AlbumData): AlbumData {
   return {
     ...data,
     textColors: normalizeTextColors(data.textColors),
+    coverColor: data.coverColor ?? DEFAULT_COVER_COLOR,
+    coverImageFull: data.coverImageFull ?? false,
     coverTitleSize: titleSize,
     coverSubtitleSize: subtitleSize,
     // Si nunca se ajustó la vista móvil, hereda el valor de escritorio.
@@ -105,7 +142,33 @@ export default function AlbumView({ albumId, profile, onOpenProfile, onExit, mod
   // En modo 'view' el álbum es de solo lectura: sin editor ni guardado.
   const readOnly = mode === 'view'
   const canEdit = mode !== 'view'
-  const [album, setAlbum] = useState<AlbumData>(() => loadInitial(albumId))
+  // Copia local (o álbum vacío) como contenido provisional hasta que llegue lo
+  // guardado en el servidor.
+  const [initialAlbum] = useState<AlbumData>(() => loadInitial(albumId))
+  // El álbum vive en un documento CRDT (Yjs): varias personas pueden editarlo a
+  // la vez. `setAlbum` conserva el contrato de un `useState` (valor o función).
+  const [docReady, setDocReady] = useState(false)
+  const { album, setAlbum, replaceAlbum, replaceFromState, getYjsState, syncStatus, peers, setFocus } = useAlbumDoc({
+    albumId,
+    initial: initialAlbum,
+    // Solo se sincroniza en modo edición y una vez cargado el álbum.
+    syncEnabled: canEdit && supabaseEnabled && Boolean(albumId) && docReady,
+    // Identidad publicada en la presencia (avatares de colaboradores).
+    presenceKey: profile?.id,
+    presenceName: profile ? `${profile.firstName} ${profile.lastName}`.trim() : undefined,
+    presenceAvatar: profile?.avatarUrl ?? null,
+  })
+  // Colaboradores conectados ahora mismo, sin contar al usuario actual.
+  const collaborators = useMemo(
+    () => peers.filter(peer => peer.key !== profile?.id),
+    [peers, profile?.id]
+  )
+  // Campo en edición → colaborador que lo tiene, para el resaltado remoto.
+  const fieldOwners = useMemo(() => {
+    const owners = new Map<string, Peer>()
+    for (const peer of collaborators) if (peer.field) owners.set(peer.field, peer)
+    return owners
+  }, [collaborators])
   const [opened, setOpened] = useState(false)
   const [coverOpening, setCoverOpening] = useState(false)
   const [coverClosing, setCoverClosing] = useState(false)
@@ -113,6 +176,12 @@ export default function AlbumView({ albumId, profile, onOpenProfile, onExit, mod
   const [flip, setFlip] = useState<'next' | 'prev' | null>(null)
   const [selectedPhoto, setSelectedPhoto] = useState<{ photo: Photo; side: 'left' | 'right' } | null>(null)
   const [editorOpen, setEditorOpen] = useState(false)
+  // Al cerrar el editor (o al desmontar) se limpia el campo publicado, para que
+  // los demás no vean un resaltado fantasma.
+  useEffect(() => {
+    if (!editorOpen) setFocus(null)
+  }, [editorOpen, setFocus])
+  useEffect(() => () => setFocus(null), [setFocus])
   // Índice de la página pendiente de confirmar para eliminar (null = sin diálogo).
   const [pendingPageDelete, setPendingPageDelete] = useState<number | null>(null)
   // Fotografía pendiente de confirmar para eliminar (null = sin diálogo).
@@ -120,6 +189,8 @@ export default function AlbumView({ albumId, profile, onOpenProfile, onExit, mod
   const [expandedPageEditors, setExpandedPageEditors] = useState<Record<string, boolean>>({})
   // Vista cuyos tamaños de portada se están editando en el panel.
   const [coverSizeTarget, setCoverSizeTarget] = useState<'desktop' | 'mobile'>('desktop')
+  // La sección Portada arranca abierta y se puede comprimir para ahorrar espacio.
+  const [coverSectionExpanded, setCoverSectionExpanded] = useState(true)
   const [draggedPageId, setDraggedPageId] = useState<string | null>(null)
   const [dragOverPageId, setDragOverPageId] = useState<string | null>(null)
   // Mitad de la tarjeta sobre la que se está arrastrando: define si la página
@@ -175,6 +246,10 @@ export default function AlbumView({ albumId, profile, onOpenProfile, onExit, mod
     item => currentPrintedPage >= item.startPage && currentPrintedPage <= item.endPage && item.src.trim()
   ), [album.music, currentPrintedPage])
   const textColors = { ...DEFAULT_TEXT_COLORS, ...album.textColors }
+  const coverColor = album.coverColor ?? DEFAULT_COVER_COLOR
+  // Con la imagen a pantalla completa, el título y el subtítulo no se dibujan
+  // encima: la propia imagen ya los trae. Solo aplica si hay imagen cargada.
+  const coverImageFull = (album.coverImageFull ?? false) && album.coverImage.trim() !== ''
   const coverTitleSize = album.coverTitleSize ?? DEFAULT_COVER_TITLE_SIZE
   const coverSubtitleSize = album.coverSubtitleSize ?? DEFAULT_COVER_SUBTITLE_SIZE
   const coverTitleSizeMobile = album.coverTitleSizeMobile ?? coverTitleSize
@@ -186,6 +261,7 @@ export default function AlbumView({ albumId, profile, onOpenProfile, onExit, mod
   const pageSubtitleSizeMobile = album.pageSubtitleSizeMobile ?? pageSubtitleSize
   const pageCaptionSizeMobile = album.pageCaptionSizeMobile ?? pageCaptionSize
   const albumTextStyles = {
+    '--cover-color': coverColor,
     '--cover-title-color': textColors.coverTitle,
     '--cover-subtitle-color': textColors.coverSubtitle,
     '--page-title-color': textColors.pageTitle,
@@ -236,16 +312,31 @@ export default function AlbumView({ albumId, profile, onOpenProfile, onExit, mod
       setCloudState('loading')
       setCloudMessage('Cargando álbum compartido...')
 
-      readSharedAlbum(shareToken)
-        .then(shared => {
+      // En modo edición ya se es colaborador del álbum, así que se puede leer
+      // también su instantánea CRDT; en modo "ver" solo se dispone del contenido.
+      const loading = canEdit && supabaseEnabled && albumId
+        ? loadAlbumDoc(albumId).then(({ content, yjsState }) => ({ content, yjsState }))
+        : readSharedAlbum(shareToken).then(shared => ({ content: shared?.content ?? null, yjsState: null }))
+
+      loading
+        .then(({ content, yjsState }) => {
           if (cancelled) return
-          if (shared) {
-            skipNextCloudSaveRef.current = true
-            setAlbum(normalizeAlbum(shared.content))
-          }
           cloudReadyRef.current = true
-          setCloudState(shared ? 'saved' : 'error')
-          setCloudMessage(shared ? 'Álbum cargado.' : 'Este enlace no está disponible o ha caducado.')
+          if (yjsState) {
+            skipNextCloudSaveRef.current = true
+            replaceFromState(yjsState)
+          } else if (content) {
+            skipNextCloudSaveRef.current = true
+            replaceAlbum(normalizeAlbum(content))
+          } else {
+            setDocReady(true)
+            setCloudState('error')
+            setCloudMessage('Este enlace no está disponible o ha caducado.')
+            return
+          }
+          setDocReady(true)
+          setCloudState('saved')
+          setCloudMessage('Álbum cargado.')
         })
         .catch(() => {
           if (cancelled) return
@@ -270,16 +361,23 @@ export default function AlbumView({ albumId, profile, onOpenProfile, onExit, mod
     setCloudState('loading')
     setCloudMessage('Cargando álbum...')
 
-    loadAlbum(albumId)
-      .then(remoteAlbum => {
+    loadAlbumDoc(albumId)
+      .then(({ content, yjsState }) => {
         if (cancelled) return
-        if (remoteAlbum) {
-          skipNextCloudSaveRef.current = true
-          setAlbum(normalizeAlbum(remoteAlbum))
-        }
         cloudReadyRef.current = true
+        if (yjsState) {
+          // El álbum ya se abrió antes con el editor colaborativo: se restaura
+          // su documento (conserva el historial de ediciones y fusión).
+          skipNextCloudSaveRef.current = true
+          replaceFromState(yjsState)
+        } else if (content) {
+          // Álbum antiguo sin instantánea CRDT: se parte de su contenido.
+          skipNextCloudSaveRef.current = true
+          replaceAlbum(normalizeAlbum(content))
+        }
+        setDocReady(true)
         setCloudState('saved')
-        setCloudMessage(remoteAlbum ? 'Álbum cargado.' : 'Conectado. El álbum se guardará en Supabase.')
+        setCloudMessage(content || yjsState ? 'Álbum cargado.' : 'Conectado. El álbum se guardará en Supabase.')
       })
       .catch(() => {
         if (cancelled) return
@@ -309,7 +407,7 @@ export default function AlbumView({ albumId, profile, onOpenProfile, onExit, mod
       if (!payload) return
       setCloudState('saving')
       setCloudMessage('Guardando cambios en Supabase...')
-      saveAlbum(albumId, payload)
+      saveAlbum(albumId, payload, getYjsState())
         .then(() => {
           setCloudState('saved')
           setCloudMessage('Cambios sincronizados en la nube.')
@@ -389,7 +487,7 @@ export default function AlbumView({ albumId, profile, onOpenProfile, onExit, mod
     // Al salir del álbum se guarda sin esperar, para no perder el último cambio.
     window.clearTimeout(saveTimerRef.current)
     const pending = pendingAlbumRef.current
-    if (pending && albumId && canEdit) saveAlbum(albumId, pending).catch(() => undefined)
+    if (pending && albumId && canEdit) saveAlbum(albumId, pending, getYjsState()).catch(() => undefined)
   }, [])
 
   function openAlbum() {
@@ -632,6 +730,31 @@ export default function AlbumView({ albumId, profile, onOpenProfile, onExit, mod
     if (event.animationName === 'flip-next' || event.animationName === 'flip-prev') commitFlip()
   }
 
+  // --- Presencia por campo (resaltado remoto) --------------------------------
+  // Identifica el campo de un evento de foco leyendo su atributo data-field.
+  function fieldIdOf(target: EventTarget | null): string | null {
+    return target instanceof HTMLElement ? target.dataset.field ?? null : null
+  }
+
+  // Los eventos de foco burbujean, así que basta un manejador en el panel.
+  function handleFieldFocus(event: FocusEvent<HTMLDivElement>) {
+    const id = fieldIdOf(event.target)
+    if (id) setFocus(id)
+  }
+
+  function handleFieldBlur(event: FocusEvent<HTMLDivElement>) {
+    const id = fieldIdOf(event.target)
+    if (id) setFocus(null)
+  }
+
+  // Props de un campo editable: identificador + resaltado si otro lo está editando.
+  function fieldProps(id: string): FieldProps {
+    const owner = fieldOwners.get(id)
+    return owner
+      ? { 'data-field': id, className: 'collab-field-remote', style: { '--collab-color': peerColor(owner.key) } as CSSProperties }
+      : { 'data-field': id }
+  }
+
   function updateAlbum(patch: Partial<AlbumData>) {
     setAlbum(current => ({ ...current, ...patch }))
   }
@@ -824,7 +947,7 @@ export default function AlbumView({ albumId, profile, onOpenProfile, onExit, mod
     if (!supabaseEnabled || !albumId) return
     setCloudState('saving')
     setCloudMessage('Sincronizando álbum en Supabase...')
-    saveAlbum(albumId, album)
+    saveAlbum(albumId, album, getYjsState())
       .then(() => {
         setCloudState('saved')
         setCloudMessage('Sincronización completada.')
@@ -854,7 +977,7 @@ export default function AlbumView({ albumId, profile, onOpenProfile, onExit, mod
         if (!parsed.title || !Array.isArray(parsed.pages) || parsed.pages.length < 2) {
           throw new Error('El archivo no parece ser una configuración válida de álbum.')
         }
-        setAlbum(normalizeAlbum(parsed))
+        replaceAlbum(normalizeAlbum(parsed))
         setSpread(0)
         setMusicEnabled(false)
         setMusicNotice('Álbum importado correctamente.')
@@ -951,6 +1074,9 @@ export default function AlbumView({ albumId, profile, onOpenProfile, onExit, mod
   return (
     <main className="app-shell" style={albumTextStyles}>
       <TopBar profile={profile} onOpenProfile={onOpenProfile} onBack={onExit} backLabel={mode === 'owner' ? 'Mis álbumes' : 'Salir'}>
+        {canEdit && supabaseEnabled && albumId && (
+          <CollaboratorsBar peers={collaborators} status={syncStatus} />
+        )}
         {canEdit && (
           <>
             {opened && (
@@ -990,13 +1116,17 @@ export default function AlbumView({ albumId, profile, onOpenProfile, onExit, mod
             <div className="book-shadow" />
             {renderStaticPage(album.pages[1], 'right', 1)}
             <div className="opening-cover">
-              <div className="cover-face cover-front">
+              <div className={`cover-face cover-front ${coverImageFull ? 'cover-image-full' : ''}`}>
                 {album.coverImage && <img className="cover-image" src={album.coverImage} alt="" />}
-                <span className="cover-inner-border" />
-                <span className="cover-title">{album.title || 'Nuestros recuerdos'}</span>
-                <span className="cover-rule" />
-                <span className="cover-subtitle">{album.subtitle || 'Una historia para conservar'}</span>
-                <span className="cover-stamp">M<br />✳</span>
+                {!coverImageFull && (
+                  <>
+                    <span className="cover-inner-border" />
+                    <span className="cover-title">{album.title || 'Nuestros recuerdos'}</span>
+                    <span className="cover-rule" />
+                    <span className="cover-subtitle">{album.subtitle || 'Una historia para conservar'}</span>
+                    <span className="cover-stamp">M<br />✳</span>
+                  </>
+                )}
               </div>
               <div className="cover-face cover-back">
                 {renderStaticPage(album.pages[0], 'left', 0)}
@@ -1121,63 +1251,115 @@ export default function AlbumView({ albumId, profile, onOpenProfile, onExit, mod
               </div>
               <button className="icon-button" onClick={() => setEditorOpen(false)} aria-label="Cerrar editor"><X size={19} /></button>
             </div>
-            <div className="editor-content">
-              <section className="editor-section">
-                <h3>Portada <ChevronDown size={15} /></h3>
-                <label>Título del álbum<input value={album.title} onChange={event => updateAlbum({ title: event.target.value })} placeholder="Nuestros recuerdos" /></label>
-                <label>Subtítulo<input value={album.subtitle} onChange={event => updateAlbum({ subtitle: event.target.value })} placeholder="Una historia para conservar" /></label>
-                <div className="cover-size-row">
-                  <div className="cover-size-head">
-                    <span>Tamaño de las letras de la portada</span>
-                    <div className="segmented">
-                      <button type="button" className={coverSizeTarget === 'desktop' ? 'active' : ''} onClick={() => setCoverSizeTarget('desktop')}>Escritorio</button>
-                      <button type="button" className={coverSizeTarget === 'mobile' ? 'active' : ''} onClick={() => setCoverSizeTarget('mobile')}>Móvil</button>
+            <div className="editor-content" onFocus={handleFieldFocus} onBlur={handleFieldBlur}>
+              <section className={`editor-section ${coverSectionExpanded ? '' : 'is-collapsed'}`}>
+                <h3>
+                  <button
+                    className="section-collapse-toggle"
+                    type="button"
+                    aria-expanded={coverSectionExpanded}
+                    onClick={() => setCoverSectionExpanded(value => !value)}
+                  >
+                    <span>Portada</span>
+                    <ChevronDown size={15} className={coverSectionExpanded ? '' : 'rotated'} />
+                  </button>
+                </h3>
+                {coverSectionExpanded && (
+                  <>
+                    <label>Título del álbum<input {...fieldProps('album:title')} value={album.title} onChange={event => updateAlbum({ title: event.target.value })} placeholder="Nuestros recuerdos" /><CollabTag owner={fieldOwners.get('album:title')} /></label>
+                    <label>Subtítulo<input {...fieldProps('album:subtitle')} value={album.subtitle} onChange={event => updateAlbum({ subtitle: event.target.value })} placeholder="Una historia para conservar" /><CollabTag owner={fieldOwners.get('album:subtitle')} /></label>
+                    <div className="cover-color-block">
+                      <label>Color de la portada y los bordes
+                        <div className="color-input-row">
+                          <input {...fieldProps('album:coverColor')} type="color" value={coverColor} onChange={event => updateAlbum({ coverColor: event.target.value })} aria-label="Color de la portada y los bordes de las páginas" />
+                          <input value={coverColor} readOnly aria-label="Código del color de la portada" />
+                        </div>
+                        <CollabTag owner={fieldOwners.get('album:coverColor')} />
+                      </label>
+                      <div className="cover-color-presets" role="group" aria-label="Colores predefinidos de la portada">
+                        {COVER_COLOR_PRESETS.map(preset => (
+                          <button
+                            key={preset.value}
+                            type="button"
+                            className={`cover-color-swatch ${coverColor.toLowerCase() === preset.value ? 'active' : ''}`}
+                            style={{ background: preset.value }}
+                            onClick={() => updateAlbum({ coverColor: preset.value })}
+                            title={preset.name}
+                            aria-label={`Usar color ${preset.name}`}
+                          />
+                        ))}
+                      </div>
                     </div>
-                  </div>
-                  <div className="cover-size-field">
-                    <div className="cover-size-head">
-                      <span>Título</span>
-                      <span>{(coverSizeTarget === 'desktop' ? coverTitleSize : coverTitleSizeMobile)}%</span>
+                    <p className="field-help">El color elegido pinta la portada (con sus tonos) y el marco decorativo de todas las páginas del álbum.</p>
+                    <div className="cover-size-row">
+                      <div className="cover-size-head">
+                        <span>Tamaño de las letras de la portada</span>
+                        <div className="segmented">
+                          <button type="button" className={coverSizeTarget === 'desktop' ? 'active' : ''} onClick={() => setCoverSizeTarget('desktop')}>Escritorio</button>
+                          <button type="button" className={coverSizeTarget === 'mobile' ? 'active' : ''} onClick={() => setCoverSizeTarget('mobile')}>Móvil</button>
+                        </div>
+                      </div>
+                      <div className="cover-size-field">
+                        <div className="cover-size-head">
+                          <span>Título</span>
+                          <span>{(coverSizeTarget === 'desktop' ? coverTitleSize : coverTitleSizeMobile)}%</span>
+                        </div>
+                        <input
+                          type="range"
+                          min="60"
+                          max="180"
+                          step="5"
+                          value={coverSizeTarget === 'desktop' ? coverTitleSize : coverTitleSizeMobile}
+                          onChange={event => updateAlbum(coverSizeTarget === 'desktop'
+                            ? { coverTitleSize: Number(event.target.value) }
+                            : { coverTitleSizeMobile: Number(event.target.value) })}
+                          aria-label={`Tamaño del título de la portada (${coverSizeTarget === 'desktop' ? 'escritorio' : 'móvil'})`}
+                        />
+                      </div>
+                      <div className="cover-size-field">
+                        <div className="cover-size-head">
+                          <span>Subtítulo</span>
+                          <span>{(coverSizeTarget === 'desktop' ? coverSubtitleSize : coverSubtitleSizeMobile)}%</span>
+                        </div>
+                        <input
+                          type="range"
+                          min="60"
+                          max="180"
+                          step="5"
+                          value={coverSizeTarget === 'desktop' ? coverSubtitleSize : coverSubtitleSizeMobile}
+                          onChange={event => updateAlbum(coverSizeTarget === 'desktop'
+                            ? { coverSubtitleSize: Number(event.target.value) }
+                            : { coverSubtitleSizeMobile: Number(event.target.value) })}
+                          aria-label={`Tamaño del subtítulo de la portada (${coverSizeTarget === 'desktop' ? 'escritorio' : 'móvil'})`}
+                        />
+                      </div>
                     </div>
-                    <input
-                      type="range"
-                      min="60"
-                      max="180"
-                      step="5"
-                      value={coverSizeTarget === 'desktop' ? coverTitleSize : coverTitleSizeMobile}
-                      onChange={event => updateAlbum(coverSizeTarget === 'desktop'
-                        ? { coverTitleSize: Number(event.target.value) }
-                        : { coverTitleSizeMobile: Number(event.target.value) })}
-                      aria-label={`Tamaño del título de la portada (${coverSizeTarget === 'desktop' ? 'escritorio' : 'móvil'})`}
-                    />
-                  </div>
-                  <div className="cover-size-field">
-                    <div className="cover-size-head">
-                      <span>Subtítulo</span>
-                      <span>{(coverSizeTarget === 'desktop' ? coverSubtitleSize : coverSubtitleSizeMobile)}%</span>
+                    <p className="field-help">Elige arriba la vista y ajusta las letras solo en esa. 100% es el tamaño predeterminado de cada vista.</p>
+                    <label>URL de imagen para portada<input {...fieldProps('album:coverImage')} value={album.coverImage} onChange={event => updateAlbum({ coverImage: event.target.value })} onPaste={event => pasteImageFile(event, dataUrl => updateAlbum({ coverImage: dataUrl }))} placeholder="https://... o pega con Ctrl+V" /><CollabTag owner={fieldOwners.get('album:coverImage')} /></label>
+                    <div className="upload-row">
+                      <button className="outline-button" onClick={() => coverFileRef.current?.click()}><Upload size={15} /> Subir desde el dispositivo</button>
+                      {album.coverImage && <button className="outline-button" onClick={() => { clearCloudMedia(album.coverImage); updateAlbum({ coverImage: '' }) }}><Trash2 size={15} /> Quitar</button>}
                     </div>
-                    <input
-                      type="range"
-                      min="60"
-                      max="180"
-                      step="5"
-                      value={coverSizeTarget === 'desktop' ? coverSubtitleSize : coverSubtitleSizeMobile}
-                      onChange={event => updateAlbum(coverSizeTarget === 'desktop'
-                        ? { coverSubtitleSize: Number(event.target.value) }
-                        : { coverSubtitleSizeMobile: Number(event.target.value) })}
-                      aria-label={`Tamaño del subtítulo de la portada (${coverSizeTarget === 'desktop' ? 'escritorio' : 'móvil'})`}
-                    />
-                  </div>
-                </div>
-                <p className="field-help">Elige arriba la vista y ajusta las letras solo en esa. 100% es el tamaño predeterminado de cada vista.</p>
-                <label>URL de imagen para portada<input value={album.coverImage} onChange={event => updateAlbum({ coverImage: event.target.value })} onPaste={event => pasteImageFile(event, dataUrl => updateAlbum({ coverImage: dataUrl }))} placeholder="https://... o pega con Ctrl+V" /></label>
-                <div className="upload-row">
-                  <button className="outline-button" onClick={() => coverFileRef.current?.click()}><Upload size={15} /> Subir desde el dispositivo</button>
-                  {album.coverImage && <button className="outline-button" onClick={() => { clearCloudMedia(album.coverImage); updateAlbum({ coverImage: '' }) }}><Trash2 size={15} /> Quitar</button>}
-                </div>
-                <input ref={coverFileRef} type="file" accept="image/*" hidden onChange={event => { uploadCover(event.target.files?.[0]); event.target.value = '' }} />
-                {album.coverImage && <div className="media-preview"><img src={album.coverImage} alt="Vista previa de la portada" /></div>}
-                <p className="field-help">Pega un enlace directo, pega una imagen con Ctrl+V o súbela desde tu dispositivo. Las imágenes se comprimen y reescalan automáticamente (WebP) antes de subirse. Si Supabase está configurado, las imágenes locales se suben al bucket del usuario.</p>
+                    <input ref={coverFileRef} type="file" accept="image/*" hidden onChange={event => { uploadCover(event.target.files?.[0]); event.target.value = '' }} />
+                    {album.coverImage && (
+                      <>
+                        <div className="media-preview"><img src={album.coverImage} alt="Vista previa de la portada" /></div>
+                        <label className="checkbox-field">
+                          <input
+                            {...fieldProps('album:coverImageFull')}
+                            type="checkbox"
+                            checked={album.coverImageFull ?? false}
+                            onChange={event => updateAlbum({ coverImageFull: event.target.checked })}
+                          />
+                          <span>Mostrar la imagen completa (sin el título ni el subtítulo encima)</span>
+                          <CollabTag owner={fieldOwners.get('album:coverImageFull')} />
+                        </label>
+                        <p className="field-help">Actívalo si tu imagen ya incluye el nombre y el subtítulo: se verá nítida, sin capas encima. Desactívalo para usar la imagen de fondo con el título y el subtítulo dibujados por el álbum.</p>
+                      </>
+                    )}
+                    <p className="field-help">Pega un enlace directo, pega una imagen con Ctrl+V o súbela desde tu dispositivo. Las imágenes se comprimen y reescalan automáticamente (WebP) antes de subirse. Si Supabase está configurado, las imágenes locales se suben al bucket del usuario.</p>
+                  </>
+                )}
               </section>
 
               <section className="editor-section">
@@ -1191,16 +1373,18 @@ export default function AlbumView({ albumId, profile, onOpenProfile, onExit, mod
                   <label className="color-field">
                     <span>Título de la portada</span>
                     <div className="color-input-row">
-                      <input type="color" value={textColors.coverTitle} onChange={event => updateTextColor('coverTitle', event.target.value)} aria-label="Color del título de la portada" />
+                      <input {...fieldProps('colors:coverTitle')} type="color" value={textColors.coverTitle} onChange={event => updateTextColor('coverTitle', event.target.value)} aria-label="Color del título de la portada" />
                       <input value={textColors.coverTitle} readOnly aria-label="Código del color del título de la portada" />
                     </div>
+                    <CollabTag owner={fieldOwners.get('colors:coverTitle')} />
                   </label>
                   <label className="color-field">
                     <span>Subtítulo de la portada</span>
                     <div className="color-input-row">
-                      <input type="color" value={textColors.coverSubtitle} onChange={event => updateTextColor('coverSubtitle', event.target.value)} aria-label="Color del subtítulo de la portada" />
+                      <input {...fieldProps('colors:coverSubtitle')} type="color" value={textColors.coverSubtitle} onChange={event => updateTextColor('coverSubtitle', event.target.value)} aria-label="Color del subtítulo de la portada" />
                       <input value={textColors.coverSubtitle} readOnly aria-label="Código del color del subtítulo de la portada" />
                     </div>
+                    <CollabTag owner={fieldOwners.get('colors:coverSubtitle')} />
                   </label>
                 </div>
                 <p className="editor-subhead">Páginas</p>
@@ -1208,30 +1392,34 @@ export default function AlbumView({ albumId, profile, onOpenProfile, onExit, mod
                   <label className="color-field">
                     <span>Títulos</span>
                     <div className="color-input-row">
-                      <input type="color" value={textColors.pageTitle} onChange={event => updateTextColor('pageTitle', event.target.value)} aria-label="Color de títulos de las páginas" />
+                      <input {...fieldProps('colors:pageTitle')} type="color" value={textColors.pageTitle} onChange={event => updateTextColor('pageTitle', event.target.value)} aria-label="Color de títulos de las páginas" />
                       <input value={textColors.pageTitle} readOnly aria-label="Código del color de títulos de las páginas" />
                     </div>
+                    <CollabTag owner={fieldOwners.get('colors:pageTitle')} />
                   </label>
                   <label className="color-field">
                     <span>Subtítulos</span>
                     <div className="color-input-row">
-                      <input type="color" value={textColors.pageSubtitle} onChange={event => updateTextColor('pageSubtitle', event.target.value)} aria-label="Color de subtítulos de las páginas" />
+                      <input {...fieldProps('colors:pageSubtitle')} type="color" value={textColors.pageSubtitle} onChange={event => updateTextColor('pageSubtitle', event.target.value)} aria-label="Color de subtítulos de las páginas" />
                       <input value={textColors.pageSubtitle} readOnly aria-label="Código del color de subtítulos de las páginas" />
                     </div>
+                    <CollabTag owner={fieldOwners.get('colors:pageSubtitle')} />
                   </label>
                   <label className="color-field">
                     <span>Descripción corta</span>
                     <div className="color-input-row">
-                      <input type="color" value={textColors.caption} onChange={event => updateTextColor('caption', event.target.value)} aria-label="Color de descripción corta" />
+                      <input {...fieldProps('colors:caption')} type="color" value={textColors.caption} onChange={event => updateTextColor('caption', event.target.value)} aria-label="Color de descripción corta" />
                       <input value={textColors.caption} readOnly aria-label="Código del color de descripción corta" />
                     </div>
+                    <CollabTag owner={fieldOwners.get('colors:caption')} />
                   </label>
                   <label className="color-field">
                     <span>Descripción detallada</span>
                     <div className="color-input-row">
-                      <input type="color" value={textColors.description} onChange={event => updateTextColor('description', event.target.value)} aria-label="Color de descripción detallada" />
+                      <input {...fieldProps('colors:description')} type="color" value={textColors.description} onChange={event => updateTextColor('description', event.target.value)} aria-label="Color de descripción detallada" />
                       <input value={textColors.description} readOnly aria-label="Código del color de descripción detallada" />
                     </div>
+                    <CollabTag owner={fieldOwners.get('colors:description')} />
                   </label>
                 </div>
               </section>
@@ -1241,7 +1429,7 @@ export default function AlbumView({ albumId, profile, onOpenProfile, onExit, mod
                   <h3>Tamaño del texto de las páginas</h3>
                   <button className="outline-button small" onClick={resetPageTextSizes}>Restaurar</button>
                 </div>
-                <p className="field-help">Ajusta el tamaño de los títulos, subtítulos y descripciones cortas de las páginas de fotos. Usa el selector Escritorio / Móvil de la portada para cambiar de vista; 100% es el tamaño predeterminado de cada una.</p>
+                <p className="field-help">Ajusta el tamaño de los títulos, subtítulos y descripciones cortas de las páginas. También se aplica a las páginas de dedicatoria: su título sigue a «Título» y su mensaje a «Subtítulo». Usa el selector Escritorio / Móvil de la portada para cambiar de vista; 100% es el tamaño predeterminado de cada una.</p>
                 <div className="cover-size-row">
                   <div className="cover-size-field">
                     <div className="cover-size-head">
@@ -1317,8 +1505,8 @@ export default function AlbumView({ albumId, profile, onOpenProfile, onExit, mod
                     </div>
                     {index < 2 ? (
                       <>
-                        <label>Título opcional<input value={page.title} onChange={event => updatePage(index, { title: event.target.value })} placeholder="Para ti..." /></label>
-                        <label>Dedicatoria<textarea value={page.text ?? ''} onChange={event => updatePage(index, { text: event.target.value })} placeholder="Escribe aquí unas palabras..." rows={3} /></label>
+                        <label>Título opcional<input {...fieldProps(`page:${page.id}:title`)} value={page.title} onChange={event => updatePage(index, { title: event.target.value })} placeholder="Para ti..." /><CollabTag owner={fieldOwners.get(`page:${page.id}:title`)} /></label>
+                        <label>Dedicatoria<textarea {...fieldProps(`page:${page.id}:text`)} value={page.text ?? ''} onChange={event => updatePage(index, { text: event.target.value })} placeholder="Escribe aquí unas palabras..." rows={3} /><CollabTag owner={fieldOwners.get(`page:${page.id}:text`)} /></label>
                       </>
                     ) : (
                       <>
@@ -1356,21 +1544,21 @@ export default function AlbumView({ albumId, profile, onOpenProfile, onExit, mod
                         </div>
                         {expandedPageEditors[page.id] && (
                           <>
-                            <label>Título<input value={page.title} onChange={event => updatePage(index, { title: event.target.value })} /></label>
-                            <label>Subtítulo<input value={page.subtitle} onChange={event => updatePage(index, { subtitle: event.target.value })} /></label>
-                            <label>Subtítulo intermedio (opcional)<input value={page.midSubtitle ?? ''} onChange={event => updatePage(index, { midSubtitle: event.target.value })} placeholder="Aparece entre la segunda y la tercera foto" /></label>
+                            <label>Título<input {...fieldProps(`page:${page.id}:title`)} value={page.title} onChange={event => updatePage(index, { title: event.target.value })} /><CollabTag owner={fieldOwners.get(`page:${page.id}:title`)} /></label>
+                            <label>Subtítulo<input {...fieldProps(`page:${page.id}:subtitle`)} value={page.subtitle} onChange={event => updatePage(index, { subtitle: event.target.value })} /><CollabTag owner={fieldOwners.get(`page:${page.id}:subtitle`)} /></label>
+                            <label>Subtítulo intermedio (opcional)<input {...fieldProps(`page:${page.id}:midSubtitle`)} value={page.midSubtitle ?? ''} onChange={event => updatePage(index, { midSubtitle: event.target.value })} placeholder="Aparece entre la segunda y la tercera foto" /><CollabTag owner={fieldOwners.get(`page:${page.id}:midSubtitle`)} /></label>
                             <div className="photo-editor-list">
                               {page.photos.map((photo, photoIndex) => (
                                 <div className="photo-editor-item" key={photo.id}>
                                   <div className="photo-editor-top"><span>Foto {photoIndex + 1}</span><button className="mini-icon danger" onClick={() => removePhoto(index, photo.id)} aria-label="Eliminar foto"><Trash2 size={13} /></button></div>
                                   {photo.src && <div className="media-preview"><img src={photo.src} alt="" /></div>}
-                                  <label>URL de la imagen<input value={photo.src} onChange={event => updatePhoto(index, photo.id, { src: event.target.value, thumb: '' })} onPaste={event => pastePhotoImage(event, index, photo)} placeholder="https://... o pega con Ctrl+V" /></label>
+                                  <label>URL de la imagen<input {...fieldProps(`photo:${photo.id}:src`)} value={photo.src} onChange={event => updatePhoto(index, photo.id, { src: event.target.value, thumb: '' })} onPaste={event => pastePhotoImage(event, index, photo)} placeholder="https://... o pega con Ctrl+V" /><CollabTag owner={fieldOwners.get(`photo:${photo.id}:src`)} /></label>
                                   <div className="upload-row">
                                     <button className="outline-button" onClick={() => { photoTargetRef.current = { pageIndex: index, photoId: photo.id }; photoFileRef.current?.click() }}><Upload size={15} /> Subir desde el dispositivo</button>
                                     {photo.src && <button className="outline-button" onClick={() => { clearPhotoMedia(photo.src, photo.thumb); updatePhoto(index, photo.id, { src: '', thumb: '' }) }}><Trash2 size={15} /> Quitar</button>}
                                   </div>
-                                  <label>Descripción breve<input value={photo.caption} onChange={event => updatePhoto(index, photo.id, { caption: event.target.value })} /></label>
-                                  <label>Descripción extensa<textarea value={photo.description} onChange={event => updatePhoto(index, photo.id, { description: event.target.value })} rows={2} /></label>
+                                  <label>Descripción breve<input {...fieldProps(`photo:${photo.id}:caption`)} value={photo.caption} onChange={event => updatePhoto(index, photo.id, { caption: event.target.value })} /><CollabTag owner={fieldOwners.get(`photo:${photo.id}:caption`)} /></label>
+                                  <label>Descripción extensa<textarea {...fieldProps(`photo:${photo.id}:description`)} value={photo.description} onChange={event => updatePhoto(index, photo.id, { description: event.target.value })} rows={2} /><CollabTag owner={fieldOwners.get(`photo:${photo.id}:description`)} /></label>
                                 </div>
                               ))}
                             </div>
@@ -1394,11 +1582,11 @@ export default function AlbumView({ albumId, profile, onOpenProfile, onExit, mod
                       <strong>{item.title || 'Canción'}</strong>
                       <button className="mini-icon danger" onClick={() => removeMusicRange(item)} aria-label="Eliminar canción"><Trash2 size={14} /></button>
                     </div>
-                    <label>Nombre<input value={item.title} onChange={event => updateMusic(item.id, { title: event.target.value })} /></label>
+                    <label>Nombre<input {...fieldProps(`music:${item.id}:title`)} value={item.title} onChange={event => updateMusic(item.id, { title: event.target.value })} /><CollabTag owner={fieldOwners.get(`music:${item.id}:title`)} /></label>
                     {item.src.startsWith(AUDIO_PREFIX) ? (
                       <p className="stored-media"><Music2 size={13} /> Canción guardada en este navegador</p>
                     ) : (
-                      <label>URL del audio<input value={item.src} onChange={event => updateMusic(item.id, { src: event.target.value })} onPaste={event => pasteAudioFile(event, item.id)} placeholder="https://.../cancion.mp3 o pega con Ctrl+V" /></label>
+                      <label>URL del audio<input {...fieldProps(`music:${item.id}:src`)} value={item.src} onChange={event => updateMusic(item.id, { src: event.target.value })} onPaste={event => pasteAudioFile(event, item.id)} placeholder="https://.../cancion.mp3 o pega con Ctrl+V" /><CollabTag owner={fieldOwners.get(`music:${item.id}:src`)} /></label>
                     )}
                     <div className="upload-row">
                       <button className="outline-button" onClick={() => { musicTargetRef.current = item.id; musicFileRef.current?.click() }}><Upload size={15} /> Subir desde el dispositivo</button>

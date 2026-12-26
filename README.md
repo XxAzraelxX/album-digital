@@ -34,7 +34,7 @@ Los usuarios pueden gestionar su propia colección, recuperar sus recuerdos desd
 | :--- | :--- |
 | 📖 Apertura visual y navegación por pliegos | 🎨 Portadas, textos, tipografías y colores |
 | 🖼️ Fotografías ampliables con descripciones | 🎵 Música por rangos de páginas |
-| 🔗 Enlaces de lectura y edición | 👥 Colaboración mediante enlaces |
+| 🔗 Enlaces de lectura y edición | 👥 Colaboración en tiempo real |
 | 🔐 Autenticación por correo o Google | ☁️ Guardado automático en la nube |
 | 📱 Controles adaptados a pantallas táctiles | 📦 Importación y exportación JSON |
 
@@ -77,10 +77,10 @@ Los usuarios pueden gestionar su propia colección, recuperar sus recuerdos desd
 <details>
 <summary><b>🔗 Compartición y colaboración</b></summary>
 
-| Permiso | Requiere cuenta | Capacidades |
-| :--- | :---: | :--- |
-| **Solo ver** | No | Visualizar el álbum mediante su enlace. |
-| **Puede editar** | Sí | Leer, editar y subir archivos a la carpeta del álbum como colaborador. |
+| Permiso            | Requiere cuenta | Capacidades |
+| :---               |      :---:      | :---        |
+| **Solo ver**       |        No       | Visualizar el álbum mediante su enlace. |
+| **Puede editar**   |        Sí       | Leer, editar y subir archivos a la carpeta del álbum como colaborador. |
 
 - Generación de enlaces con token y permiso.
 - Envío por WhatsApp, correo electrónico o copia al portapapeles.
@@ -99,6 +99,17 @@ El token identifica el álbum compartido y el parámetro `album` es informativo.
 </details>
 
 <details>
+<summary><b>👥 Edición colaborativa en tiempo real</b></summary>
+
+- Varias personas con permiso de edición pueden trabajar en el mismo álbum a la vez sin pisarse: los cambios se combinan página a página, texto a texto, en lugar de sobrescribir todo el documento.
+- Cada álbum se sincroniza por un canal privado de Supabase Realtime (`album:<id>`), autorizado mediante políticas RLS sobre `realtime.messages`.
+- La barra superior muestra el estado de la conexión y los avatares de quienes están editando en ese momento (presencia).
+- Cada colaborador tiene un color propio, derivado de su cuenta. Cuando alguien enfoca un campo del editor, los demás ven ese campo resaltado con su color y una etiqueta con su nombre, como en Drive.
+- El álbum se guarda de forma híbrida: el documento `content` (JSONB) sigue siendo la fuente para el panel y la compatibilidad, y `yjs_state` conserva la instantánea CRDT que permite la fusión de ediciones.
+
+</details>
+
+<details>
 <summary><b>☁️ Sincronización, multimedia y modo local</b></summary>
 
 - Autoguardado con un breve retardo en el documento JSONB del álbum.
@@ -110,16 +121,17 @@ El token identifica el álbum compartido y el parámetro `album` es informativo.
 
 ## 🛠️ Stack tecnológico
 
-| Tecnología | Responsabilidad |
-| :--- | :--- |
-| **React 18** | Interfaz y componentes interactivos. |
-| **TypeScript** | Tipado estático y contratos de datos. |
-| **Vite 6** | Servidor de desarrollo y compilación. |
-| **Lucide React** | Sistema de iconografía. |
-| **Supabase** | PostgreSQL, Auth, Storage, RLS y funciones RPC. |
-| **IndexedDB** | Almacenamiento local de audio. |
-| **Cloudflare Turnstile** | Protección opcional contra solicitudes automatizadas. |
-| **Vercel** | Alojamiento y despliegue de la aplicación web. |
+| Tecnología                 | Responsabilidad |
+| :---                       | :---           |
+| **React 18**               | Interfaz y componentes interactivos. |
+| **TypeScript**             | Tipado estático y contratos de datos. |
+| **Vite 6**                 | Servidor de desarrollo y compilación. |
+| **Lucide React**           | Sistema de iconografía. |
+| **Yjs**                    | Documento CRDT y edición colaborativa en tiempo real. |
+| **Supabase**               | PostgreSQL, Auth, Storage, Realtime, RLS y funciones RPC. |
+| **IndexedDB**              | Almacenamiento local de audio. |
+| **Cloudflare Turnstile**   | Protección opcional contra solicitudes automatizadas. |
+| **Vercel**                 | Alojamiento y despliegue de la aplicación web. |
 
 La navegación se gestiona mediante estado y parámetros de consulta, sin una librería de enrutamiento.
 
@@ -150,12 +162,12 @@ VITE_SUPABASE_MEDIA_BUCKET=album-media
 VITE_TURNSTILE_SITE_KEY=
 ```
 
-| Variable | Requerida | Descripción |
-| :--- | :---: | :--- |
-| `VITE_SUPABASE_URL` | Nube | URL del proyecto Supabase. |
-| `VITE_SUPABASE_ANON_KEY` | Nube | Clave pública `anon` del proyecto. |
-| `VITE_SUPABASE_MEDIA_BUCKET` | No | Bucket multimedia; por defecto, `album-media`. |
-| `VITE_TURNSTILE_SITE_KEY` | No | Clave pública del widget Turnstile. |
+| Variable                     | Requerida  | Descripción |
+| :---                         | :---:      | :---        |
+| `VITE_SUPABASE_URL`          | Nube       | URL del proyecto Supabase. |
+| `VITE_SUPABASE_ANON_KEY`     | Nube       | Clave pública `anon` del proyecto. |
+| `VITE_SUPABASE_MEDIA_BUCKET` | No         | Bucket multimedia; por defecto, `album-media`. |
+| `VITE_TURNSTILE_SITE_KEY`    | No         | Clave pública del widget Turnstile. |
 
 > [!IMPORTANT]
 > Las variables con el prefijo `VITE_` se exponen al navegador. Nunca incluyas secretos OAuth, claves `service_role` ni la Secret Key de Turnstile en ellas. Mantén `.env.local` fuera del repositorio.
@@ -182,15 +194,19 @@ El comando de compilación verifica los tipos con `tsc -b` y genera la aplicaci�
 1. Crea un proyecto en [Supabase](https://supabase.com/dashboard).
 2. Abre el SQL Editor y aplica las migraciones de `supabase/migrations/` en el siguiente orden.
 
-| Orden | Migración | Propósito |
-| :---: | :--- | :--- |
-| 01 | `init_album_cloud.sql` | Tabla de álbumes, trigger de actualización, bucket multimedia y políticas iniciales. |
-| 02 | `multiuser_auth.sql` | Perfiles, propiedad de álbumes, RLS por usuario y buckets de multimedia y avatares. |
-| 03 | `finalize_multiuser.sql` | Retirada de políticas heredadas y obligatoriedad de propietario. |
-| 04 | `album_sharing.sql` | Enlaces, colaboradores, políticas RLS, permisos de Storage y RPC de compartición. |
-| 05 | `account_password.sql` | Función para consultar si la cuenta tiene contraseña propia. |
+| Orden | Migración               | Propósito |
+| :---: | :---                    | :---      |
+| 01    | `init_album_cloud.sql`  | Tabla de álbumes, trigger de actualización, bucket multimedia y políticas iniciales. |
+| 02    | `multiuser_auth.sql`    | Perfiles, propiedad de álbumes, RLS por usuario y buckets de multimedia y avatares. |
+| 03    | `finalize_multiuser.sql`| Retirada de políticas heredadas y obligatoriedad de propietario. |
+| 04    | `album_sharing.sql`     | Enlaces, colaboradores, políticas RLS, permisos de Storage y RPC de compartición. |
+| 05    | `account_password.sql`  | Función para consultar si la cuenta tiene contraseña propia. |
+| 06    | `realtime_albums.sql`   | Columna `yjs_state` y políticas de Realtime para el canal privado de cada álbum. |
 
 Las migraciones están diseñadas para ejecutarse de forma idempotente según la documentación original. Revisa los scripts y respalda los datos antes de volver a aplicarlas sobre una base existente.
+
+> [!IMPORTANT]
+> La migración `realtime_albums.sql` habilita el canal privado de edición colaborativa. Tras aplicarla, desactiva **Project Settings → Realtime → Allow public access** para que el canal privado exija las políticas RLS creadas sobre `realtime.messages`. Si aún no la has aplicado, el editor sigue funcionando en la nube: el contenido se guarda igualmente y solo se omite la instantánea CRDT y la sincronización en tiempo real.
 
 ### Autenticación y redirecciones
 
@@ -209,7 +225,7 @@ Las migraciones están diseñadas para ejecutarse de forma idempotente según la
 
 ## 🧩 Arquitectura
 
-La aplicación se ejecuta como una SPA en Vercel. Supabase gestiona identidad, datos y almacenamiento multimedia; IndexedDB permite conservar audio local.
+La aplicación se ejecuta como una SPA en Vercel. Supabase gestiona identidad, datos, almacenamiento multimedia y la sincronización en tiempo real; IndexedDB permite conservar audio local.
 
 ```mermaid
 flowchart TD
@@ -218,20 +234,35 @@ flowchart TD
     B --> G["Google OAuth"]
     A --> C["PostgreSQL · RLS · RPC"]
     A --> D["Supabase Storage"]
+    A --> R["Supabase Realtime · canal Yjs"]
     A --> E["IndexedDB / modo local"]
     T["Cloudflare Turnstile"] -. "CAPTCHA opcional" .-> A
 ```
 
+### Edición colaborativa
+
+Cada álbum abierto en modo edición se representa como un documento **Yjs** (CRDT) y se sincroniza con los demás clientes por un canal privado de Supabase Realtime llamado `album:<id>`. El módulo `src/collab/` concentra esta lógica:
+
+| Archivo                 | Responsabilidad |
+| :---                    | :---            |
+| `albumDoc.ts`           | Traduce entre el objeto `AlbumData` y el documento Yjs, y serializa la instantánea en base64. |
+| `realtimeProvider.ts`   | Protocolo de sincronización (petición/respuesta de estado y actualizaciones incrementales) y transporte sobre Supabase Realtime, incluida la presencia y el campo en edición. |
+| `useAlbumDoc.ts`        | Hook que conecta el editor con el documento y expone el álbum, el estado de la conexión y los colaboradores conectados. |
+| `CollaboratorsBar.tsx`  | Indicador de conexión y avatares de las personas que están editando. |
+| `peerColor.ts`          | Color estable por colaborador (derivado de su cuenta) para avatares y resaltados. |
+
+El editor sigue trabajando con objetos `AlbumData` planos; el hook reconcilia de forma incremental esos objetos con el documento, de modo que cada cambio produce operaciones pequeñas que Yjs puede fusionar sin conflictos.
+
 ### Modelo de datos
 
-| Recurso | Descripción |
-| :--- | :--- |
-| `public.albums` | Identificador, slug, propietario (`user_id`), título, portada, documento `content` (JSONB) y marcas de tiempo. |
-| `public.profiles` | Nombre, apellidos y avatar de cada cuenta. |
-| `public.album_shares` | Tokens de compartición, álbum, permiso, vencimiento y estado de revocación. |
-| `public.album_collaborators` | Usuarios que han canjeado un enlace de edición. |
-| `album-media` | Bucket de archivos multimedia; lectura pública y escritura del propietario y colaboradores. |
-| `avatars` | Bucket de fotografías de perfil. |
+| Recurso                       | Descripción |
+| :---                          | :---        |
+| `public.albums`               | Identificador, slug, propietario (`user_id`), título, portada, documento `content` (JSONB), instantánea CRDT `yjs_state` (texto en base64) y marcas de tiempo. |
+| `public.profiles`             | Nombre, apellidos y avatar de cada cuenta. |
+| `public.album_shares`         | Tokens de compartición, álbum, permiso, vencimiento y estado de revocación. |
+| `public.album_collaborators`  | Usuarios que han canjeado un enlace de edición. |
+| `album-media`                 | Bucket de archivos multimedia; lectura pública y escritura del propietario y colaboradores. |
+| `avatars`                     | Bucket de fotografías de perfil. |
 
 Las operaciones sensibles se apoyan en políticas RLS y funciones `SECURITY DEFINER`:
 
@@ -264,6 +295,12 @@ src/
 ├── imageOptimize.ts         # Optimización y miniaturas
 ├── password.ts              # Reglas de contraseña
 ├── seed.ts                  # Álbum inicial vacío
+├── collab/                  # Edición colaborativa (Yjs + Supabase Realtime)
+│   ├── albumDoc.ts          # Traducción AlbumData ↔ documento Yjs
+│   ├── realtimeProvider.ts  # Protocolo de sincronización y presencia
+│   ├── useAlbumDoc.ts       # Hook del documento colaborativo
+│   ├── peerColor.ts         # Color estable por colaborador
+│   └── CollaboratorsBar.tsx # Estado de conexión y avatares
 ├── types.ts                 # Tipos de datos
 └── styles.css               # Estilos
 supabase/
@@ -289,7 +326,8 @@ vercel.json                  # Configuración de despliegue
 
 ## 📌 Limitaciones conocidas
 
-- **Edición simultánea:** se utiliza el modelo «último en guardar gana». Como el álbum es un documento JSONB completo, no existe todavía sincronización colaborativa en tiempo real ni resolución automática de conflictos.
+- **Edición simultánea:** resuelta con un documento CRDT (Yjs) sobre un canal privado de Supabase Realtime. Los cambios concurrentes en campos distintos se combinan; si dos personas modifican exactamente el mismo campo a la vez, se aplica una de las dos versiones de forma determinista y ambos clientes convergen al mismo resultado.
+- **Edición sin conexión:** la fusión en tiempo real depende del canal de Realtime. Sin conexión no hay colaboración en vivo; los cambios siguen guardándose en la copia local del navegador.
 - **Reproducción de música:** los navegadores pueden requerir una interacción previa para iniciar el audio.
 - **Recursos externos:** las URL de fotos y música deben ser accesibles directamente desde el navegador; ciertos sitios bloquean su uso externo.
 - **Revocación de enlaces:** los enlaces revocados no se reactivan; es necesario generar uno nuevo. La revocación del enlace no debe confundirse con la gestión individual del acceso de colaboradores que ya lo canjearon.

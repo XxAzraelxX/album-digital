@@ -41,6 +41,11 @@ export type AlbumData = {
   title: string
   subtitle: string
   coverImage: string
+  /** Color de la portada y del marco decorativo de las páginas (hex). */
+  coverColor?: string
+  /** Si es true, la imagen de portada se muestra completa (sin el título ni el
+      subtítulo encima), pensada para diseños que ya incluyen esos textos. */
+  coverImageFull?: boolean
   textColors?: AlbumTextColors
   /** Tamaño del título/subtítulo de la portada en porcentaje (100 = predeterminado).
       Los valores sin sufijo aplican a escritorio; los "Mobile" solo a la vista móvil. */
