@@ -438,6 +438,12 @@ button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px
 .upload-row .outline-button { flex: 1; }
 .media-preview { margin-top: 12px; padding: 8px; border: 1px solid #e6ddd1; background: #fffdf8; }
 .media-preview img { display: block; width: 100%; max-height: 190px; object-fit: cover; }
+/* Esqueleto de carga: sustituye a la imagen mientras su URL firmada no está
+   lista. Brillo que recorre el bloque para indicar que está en camino. */
+.media-skeleton { display: block; width: 100%; aspect-ratio: 4 / 3; border-radius: inherit; background: linear-gradient(100deg, #ece3d6 30%, #f8f3ec 50%, #ece3d6 70%); background-size: 220% 100%; animation: media-shimmer 1.3s linear infinite; }
+.photo-frame .media-skeleton { max-height: var(--photo-max-h); }
+.media-preview .media-skeleton { max-height: 190px; }
+@keyframes media-shimmer { from { background-position: 120% 0; } to { background-position: -120% 0; } }
 .stored-media { display: flex; align-items: center; gap: 7px; margin: 12px 0 0; padding: 9px 11px; border: 1px dashed #d8cbb9; background: #faf6ef; color: #7e6c56; font-size: 10px; }
 .range-fields { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .editor-footer { padding: 14px 26px 18px; background: #f5f0e8; border-top: 1px solid var(--line); }

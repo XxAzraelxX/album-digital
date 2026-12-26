@@ -6,6 +6,7 @@ import { emptyAlbum } from './seed'
 import HoldToConfirmButton from './HoldToConfirmButton'
 import AppFooter from './AppFooter'
 import ShareDialog from './ShareDialog'
+import SignedImage from './SignedImage'
 import TopBar from './TopBar'
 import { useSignedMedia } from './signedMedia'
 import type { Profile } from './profile'
@@ -119,7 +120,7 @@ export default function AlbumsDashboard({ profile, onOpenProfile, onOpenAlbum }:
                 <button className="album-card-open" onClick={() => onOpenAlbum(album.id)} aria-label={`Abrir ${album.title}`}>
                   <div className="album-card-cover">
                     {album.coverImage
-                      ? <img src={coverUrl(album.coverImage)} alt="" loading="lazy" />
+                      ? <SignedImage src={album.coverImage} resolve={coverUrl} alt="" loading="lazy" />
                       : <span className="album-card-cover-empty"><ImagePlus size={26} strokeWidth={1.3} /></span>}
                   </div>
                   <div className="album-card-info">

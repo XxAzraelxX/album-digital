@@ -14,6 +14,7 @@ import { ACCEPT, validateFile } from './fileValidation'
 import { AUDIO_PREFIX, deleteAudio, getAudio, saveAudio } from './mediaStore'
 import { emptyAlbum } from './seed'
 import { supabaseEnabled } from './supabase'
+import SignedImage from './SignedImage'
 import { useSignedMedia } from './signedMedia'
 import { useAlbumDoc } from './collab/useAlbumDoc'
 import CollaboratorsBar from './collab/CollaboratorsBar'
@@ -1019,12 +1020,12 @@ export default function AlbumView({ albumId, profile, onOpenProfile, onExit, mod
     const showMidSubtitle = Boolean(page.midSubtitle?.trim() && bottomSection.length > 0)
     const renderPhotoCard = (photo: Photo) => interactive ? (
       <button className="photo-card" key={photo.id} onClick={() => setSelectedPhoto({ photo, side })} aria-label={`Ampliar ${photo.caption || 'fotografía'}`}>
-        <span className="photo-frame"><img src={mediaUrl(photo.thumb || photo.src)} alt={photo.caption} loading="lazy" /></span>
+        <span className="photo-frame"><SignedImage src={photo.thumb || photo.src} resolve={mediaUrl} alt={photo.caption} loading="lazy" /></span>
         <span className="photo-caption">{photo.caption}</span>
       </button>
     ) : (
       <div className="photo-card" key={photo.id}>
-        <span className="photo-frame"><img src={mediaUrl(photo.thumb || photo.src)} alt={photo.caption} loading="lazy" /></span>
+        <span className="photo-frame"><SignedImage src={photo.thumb || photo.src} resolve={mediaUrl} alt={photo.caption} loading="lazy" /></span>
         <span className="photo-caption">{photo.caption}</span>
       </div>
     )
@@ -1129,7 +1130,7 @@ export default function AlbumView({ albumId, profile, onOpenProfile, onExit, mod
             {renderStaticPage(album.pages[1], 'right', 1)}
             <div className="opening-cover">
               <div className={`cover-face cover-front ${coverImageFull ? 'cover-image-full' : ''}`}>
-                {album.coverImage && <img className="cover-image" src={mediaUrl(album.coverImage)} alt="" />}
+                {album.coverImage && <SignedImage className="cover-image" src={album.coverImage} resolve={mediaUrl} alt="" />}
                 {!coverImageFull && (
                   <>
                     <span className="cover-inner-border" />
@@ -1241,7 +1242,7 @@ export default function AlbumView({ albumId, profile, onOpenProfile, onExit, mod
                 <p>{selectedPhoto.photo.description || 'Este momento merece un lugar especial en nuestra historia.'}</p>
               </div>
             )}
-            <div className="modal-image-wrap"><img src={mediaUrl(selectedPhoto.photo.src)} alt={selectedPhoto.photo.caption} /></div>
+            <div className="modal-image-wrap"><SignedImage src={selectedPhoto.photo.src} resolve={mediaUrl} alt={selectedPhoto.photo.caption} /></div>
             {selectedPhoto.side === 'left' && (
               <div className="modal-description">
                 <p className="eyebrow">UN RECUERDO</p>
@@ -1355,7 +1356,7 @@ export default function AlbumView({ albumId, profile, onOpenProfile, onExit, mod
                     <input ref={coverFileRef} type="file" accept={ACCEPT.image} hidden onChange={event => { uploadCover(event.target.files?.[0]); event.target.value = '' }} />
                     {album.coverImage && (
                       <>
-                        <div className="media-preview"><img src={mediaUrl(album.coverImage)} alt="Vista previa de la portada" /></div>
+                        <div className="media-preview"><SignedImage src={album.coverImage} resolve={mediaUrl} alt="Vista previa de la portada" /></div>
                         <label className="checkbox-field">
                           <input
                             {...fieldProps('album:coverImageFull')}
@@ -1563,7 +1564,7 @@ export default function AlbumView({ albumId, profile, onOpenProfile, onExit, mod
                               {page.photos.map((photo, photoIndex) => (
                                 <div className="photo-editor-item" key={photo.id}>
                                   <div className="photo-editor-top"><span>Foto {photoIndex + 1}</span><button className="mini-icon danger" onClick={() => removePhoto(index, photo.id)} aria-label="Eliminar foto"><Trash2 size={13} /></button></div>
-                                  {photo.src && <div className="media-preview"><img src={mediaUrl(photo.src)} alt="" /></div>}
+                                  {photo.src && <div className="media-preview"><SignedImage src={photo.src} resolve={mediaUrl} alt="" /></div>}
                                   <label>URL de la imagen<input {...fieldProps(`photo:${photo.id}:src`)} value={photo.src} onChange={event => updatePhoto(index, photo.id, { src: event.target.value, thumb: '' })} onPaste={event => pastePhotoImage(event, index, photo)} placeholder="https://... o pega con Ctrl+V" /><CollabTag owner={fieldOwners.get(`photo:${photo.id}:src`)} /></label>
                                   <div className="upload-row">
                                     <button className="outline-button" onClick={() => { photoTargetRef.current = { pageIndex: index, photoId: photo.id }; photoFileRef.current?.click() }}><Upload size={15} /> Subir desde el dispositivo</button>

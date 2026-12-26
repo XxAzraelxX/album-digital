@@ -45,10 +45,72 @@ function json(body: unknown, status = 200) {
   })
 }
 
+// Supabase inyecta la clave privilegiada en el entorno de la función. En los
+// proyectos nuevos convive la vieja clave `service_role` (un JWT) con las claves
+// nuevas (`sb_secret_…`), así que se aceptan varios nombres y se usa la que
+// realmente tenga permisos (la antigua puede haber quedado sin verificar).
+const SERVICE_KEY_NAMES = ['SUPABASE_SERVICE_ROLE_KEY', 'SUPABASE_SECRET_KEY', 'SERVICE_ROLE_KEY']
+
+type Admin = ReturnType<typeof createClient>
+type Privileged = { client: Admin | null; hint: string }
+
+let cachedPrivileged: Privileged | null = null
+
+// Rol con el que actúa una clave. Solo se usa para los diagnósticos de error:
+// nunca se devuelve ni se registra el valor de la clave.
+function keyRole(key: string): string {
+  if (key.startsWith('sb_secret_')) return 'service_role (clave nueva)'
+  if (key.startsWith('sb_publishable_')) return 'anon (clave nueva)'
+  const parts = key.split('.')
+  if (parts.length !== 3) return 'formato desconocido'
+  try {
+    const payload = JSON.parse(atob(parts[1].replace(/-/g, '+').replace(/_/g, '/'))) as { role?: string }
+    return payload.role ?? 'sin claim role'
+  } catch {
+    return 'jwt ilegible'
+  }
+}
+
+// Se queda con el primer cliente que de verdad pueda leer la tabla de enlaces.
+async function privilegedClient(url: string): Promise<Privileged> {
+  if (cachedPrivileged?.client) return cachedPrivileged
+
+  const keys = SERVICE_KEY_NAMES
+    .map(name => ({ name, value: Deno.env.get(name)?.trim() ?? '' }))
+    .filter(entry => entry.value !== '')
+
+  let hint = 'no hay ninguna clave de servicio en el entorno de la función'
+  for (const { name, value } of keys) {
+    const client = createClient(url, value, { auth: { persistSession: false, autoRefreshToken: false } })
+    const { error } = await client.from('album_shares').select('token').limit(1)
+    if (!error) {
+      cachedPrivileged = { client, hint: '' }
+      return cachedPrivileged
+    }
+    hint = `${name} actúa como ${keyRole(value)}, pero la consulta falló: ${error.message}`
+  }
+
+  return { client: null, hint: `${hint} (claves presentes: ${keys.map(entry => entry.name).join(', ') || 'ninguna'})` }
+}
+
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: CORS_HEADERS })
   if (req.method !== 'POST') return json({ ok: false, error: 'method_not_allowed' }, 405)
 
+  try {
+    return await handle(req)
+  } catch (error) {
+    // Cualquier fallo no previsto se devuelve con su mensaje: así nunca queda un
+    // 500 opaco y se puede ver la causa en la respuesta y en los logs.
+    return json({
+      ok: false,
+      error: 'unexpected',
+      message: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+    }, 500)
+  }
+})
+
+async function handle(req: Request): Promise<Response> {
   let payload: { token?: unknown; paths?: unknown; expiresIn?: unknown }
   try {
     payload = await req.json()
@@ -66,11 +128,22 @@ Deno.serve(async (req) => {
   if (!token || paths.length === 0) return json({ ok: false, error: 'bad_request' }, 400)
   if (paths.length > MAX_PATHS) return json({ ok: false, error: 'too_many_paths' }, 400)
 
-  const admin = createClient(
-    Deno.env.get('SUPABASE_URL')!,
-    Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!,
-    { auth: { persistSession: false, autoRefreshToken: false } },
-  )
+  const supabaseUrl = Deno.env.get('SUPABASE_URL')
+  if (!supabaseUrl) {
+    return json({
+      ok: false,
+      error: 'misconfigured',
+      message: 'Falta SUPABASE_URL en el entorno de la función.',
+    }, 500)
+  }
+
+  // Se resuelve sola una clave con permisos sobre las tablas de compartición. Si
+  // ninguna sirve (p. ej. la clave de servicio quedó sin verificar), se devuelve
+  // el motivo exacto en vez de un "permission denied" opaco.
+  const { client: admin, hint } = await privilegedClient(supabaseUrl)
+  if (!admin) {
+    return json({ ok: false, error: 'misconfigured', message: hint }, 500)
+  }
 
   // 1) El token debe existir y seguir vigente.
   const { data: share, error: shareError } = await admin
@@ -79,7 +152,7 @@ Deno.serve(async (req) => {
     .eq('token', token)
     .maybeSingle()
 
-  if (shareError) return json({ ok: false, error: 'lookup_failed' }, 500)
+  if (shareError) return json({ ok: false, error: 'lookup_failed', message: shareError.message }, 500)
   if (!share || share.revoked) return json({ ok: false, error: 'not_found' }, 404)
   if (share.expires_at && Date.parse(share.expires_at) <= Date.now()) {
     return json({ ok: false, error: 'expired' }, 410)
@@ -92,7 +165,7 @@ Deno.serve(async (req) => {
     .eq('id', share.album_id)
     .maybeSingle()
 
-  if (albumError) return json({ ok: false, error: 'lookup_failed' }, 500)
+  if (albumError) return json({ ok: false, error: 'lookup_failed', message: albumError.message }, 500)
   if (!album?.user_id) return json({ ok: false, error: 'not_found' }, 404)
 
   // 3) Solo se firman rutas dentro de la carpeta del álbum autorizado.
@@ -105,12 +178,19 @@ Deno.serve(async (req) => {
     .from(MEDIA_BUCKET)
     .createSignedUrls(allowed, expiresIn)
 
-  if (signError || !signed) return json({ ok: false, error: 'sign_failed' }, 500)
+  if (signError) return json({ ok: false, error: 'sign_failed', message: signError.message }, 500)
+  if (!signed) return json({ ok: false, error: 'sign_failed', message: 'Storage no devolvió resultados.' }, 500)
 
   const urls: Record<string, string> = {}
+  const failed: string[] = []
   for (const item of signed) {
     if (item.path && item.signedUrl) urls[item.path] = item.signedUrl
+    else failed.push(item.error ?? item.path ?? 'desconocido')
+  }
+  // Si ninguna ruta se pudo firmar, el motivo de Storage es la causa del fallo.
+  if (Object.keys(urls).length === 0 && failed.length > 0) {
+    return json({ ok: false, error: 'sign_failed', message: failed.join('; ') }, 500)
   }
 
   return json({ ok: true, urls, expiresIn })
-})
+}

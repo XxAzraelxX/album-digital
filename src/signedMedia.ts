@@ -12,10 +12,43 @@ import { mediaBucket, supabase, supabaseEnabled } from './supabase'
 //     "share-media", que valida el token y la pertenencia de cada ruta.
 // Las firmas caducan: se renuevan unos minutos antes de expirar para que una
 // sesión larga (una boda, por ejemplo) no se quede sin fotos.
+//
+// Las firmas vigentes se guardan en sessionStorage. Reutilizar la MISMA URL
+// firmada al recargar permite que el navegador sirva la imagen desde su caché
+// HTTP; con una firma nueva (URL distinta en cada carga) siempre se descarga.
 
 const SIGNED_TTL_SECONDS = 3600
 const REFRESH_MARGIN_MS = 5 * 60 * 1000
 const RETRY_MS = 30 * 1000
+const CACHE_PREFIX = 'album-media-signed-v1'
+
+type CacheEntry = { url: string; expiresAt: number }
+type Cache = Record<string, CacheEntry>
+
+function readCache(): Cache {
+  try {
+    const raw = sessionStorage.getItem(`${CACHE_PREFIX}:${mediaBucket}`)
+    return raw ? (JSON.parse(raw) as Cache) : {}
+  } catch {
+    return {}
+  }
+}
+
+function writeCache(cache: Cache) {
+  try {
+    sessionStorage.setItem(`${CACHE_PREFIX}:${mediaBucket}`, JSON.stringify(cache))
+  } catch {
+    // Modo privado o cuota llena: la caché es solo una optimización.
+  }
+}
+
+// Descarta las firmas ya caducadas para que la caché no crezca sin control.
+function pruneCache(cache: Cache) {
+  const now = Date.now()
+  for (const path of Object.keys(cache)) {
+    if (cache[path].expiresAt <= now) delete cache[path]
+  }
+}
 
 // Prefijo de las URLs del bucket. Aunque el bucket sea privado, getPublicUrl()
 // construye la misma cadena; sirve para reconocer las rutas propias.
@@ -54,9 +87,30 @@ async function signWithShareToken(token: string, paths: string[]): Promise<Recor
   const { data, error } = await supabase.functions.invoke('share-media', {
     body: { token, paths, expiresIn: SIGNED_TTL_SECONDS },
   })
-  if (error) throw error
-  const result = data as { ok?: boolean; urls?: Record<string, string> } | null
-  if (!result?.ok) throw new Error('No se pudieron firmar los archivos.')
+  if (error) {
+    // Cuando la función falla (500), el cuerpo trae el detalle; se incluye para
+    // que el error sea legible en la consola y en la pestaña Network.
+    const context = (error as { context?: Response }).context
+    let detail = ''
+    if (context) {
+      const raw = await context.clone().text().catch(() => '')
+      if (raw) {
+        try {
+          const body = JSON.parse(raw) as { error?: string; message?: string; code?: string; msg?: string }
+          detail = [body.error ?? body.code, body.message ?? body.msg].filter(Boolean).join(' — ')
+        } catch {
+          // Respuesta en texto plano (p. ej. un error de arranque de la función).
+          detail = raw.slice(0, 300)
+        }
+      }
+    }
+    throw new Error(`share-media: ${detail || `respuesta ${context?.status ?? 500}`}`)
+  }
+  const result = data as { ok?: boolean; urls?: Record<string, string>; error?: string; message?: string } | null
+  if (!result?.ok) {
+    const detail = [result?.error, result?.message].filter(Boolean).join(' — ')
+    throw new Error(`share-media: ${detail || 'respuesta inválida'}`)
+  }
   return result.urls ?? {}
 }
 
@@ -87,15 +141,42 @@ export function useSignedMedia(values: string[], shareToken?: string) {
     let cancelled = false
     let timer: number | undefined
     const run = async () => {
+      const cache = readCache()
+      const now = Date.now()
+      // 1) Reutiliza las firmas que siguen vigentes: al ser la MISMA URL que en
+      //    la carga anterior, el navegador sirve la imagen desde su caché HTTP
+      //    en lugar de volver a descargarla.
+      const reuse: Record<string, string> = {}
+      const pending: string[] = []
+      for (const path of paths) {
+        const entry = cache[path]
+        if (entry && entry.expiresAt - now > REFRESH_MARGIN_MS) reuse[path] = entry.url
+        else pending.push(path)
+      }
+      if (Object.keys(reuse).length > 0) setUrls(previous => ({ ...previous, ...reuse }))
+
+      if (pending.length === 0) {
+        // Todo vigente: solo queda renovar antes de que caduque lo más próximo.
+        const nextExpiry = Math.min(...paths.map(path => cache[path].expiresAt))
+        timer = window.setTimeout(run, Math.max(nextExpiry - now - REFRESH_MARGIN_MS, RETRY_MS))
+        return
+      }
+
       try {
+        // 2) Solo se firman las rutas que no estaban en la caché.
         const signed = shareToken
-          ? await signWithShareToken(shareToken, paths)
-          : await signWithSession(paths)
+          ? await signWithShareToken(shareToken, pending)
+          : await signWithSession(pending)
         if (cancelled) return
-        setUrls(signed)
+        const expiresAt = Date.now() + SIGNED_TTL_SECONDS * 1000
+        for (const [path, url] of Object.entries(signed)) cache[path] = { url, expiresAt }
+        pruneCache(cache)
+        writeCache(cache)
+        setUrls(previous => ({ ...previous, ...signed }))
         timer = window.setTimeout(run, SIGNED_TTL_SECONDS * 1000 - REFRESH_MARGIN_MS)
-      } catch {
+      } catch (error) {
         // Fallo puntual (red, caducidad): se reintenta sin bloquear la vista.
+        console.error('No se pudieron firmar los medios del álbum:', error)
         if (!cancelled) timer = window.setTimeout(run, RETRY_MS)
       }
     }
